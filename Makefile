@@ -517,7 +517,7 @@ OBJS=		src/fastmap.o src/bwtindex.o src/utils.o src/kthread.o \
 			src/bwa_shm.o src/bwa_hugepages.o src/bwa_thp.o src/simd_dispatch.o \
 			src/fast_reader.o src/fast_reader_bseq.o src/fr_fastq.o src/stage_prof.o \
 			src/smem_dedup.o src/lockstep_width.o src/read_memo.o src/rescue_band.o \
-			src/alt_lift.o
+			src/alt_lift.o src/manifest.o
 
 # Kernel TUs (bandedSWA, kswv, ksw, sam_encode) are compiled per-tier on x86
 # and linked directly via KERNEL_TIER_OBJS_LINK. The dispatch wrappers in
@@ -1493,6 +1493,7 @@ test: test-binaries $(STANDALONE_TESTS_IN_TEST_TARGET) kvec_alloc_fail_test klib
 	BWA_MEM3=./bwa-mem3 ./test/regression/mem_seed_cli.sh
 	BWA_MEM3=./bwa-mem3 ./test/regression/mem_extend_cli.sh
 	BWA_MEM3=./bwa-mem3 ./test/regression/mem_pair_cli.sh
+	BWA_MEM3=./bwa-mem3 ./test/regression/mem_manifest_cli.sh
 	./test/regression/ndebug_gate_lint_selftest.sh
 	./test/regression/ndebug_gate_lint.sh
 	./test/regression/calloc_interpose_flag_lint_selftest.sh

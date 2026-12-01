@@ -82,7 +82,14 @@ void sp_add_chunk(const prof_chunk_t *c) {
             --g_test_fail_realloc;
             new_rows = NULL;             /* g_rows left untouched, exactly as on a real failure */
         } else {
-            new_rows = (prof_chunk_t*)realloc(g_rows, new_cap * sizeof *new_rows);
+            /* Not realloc: rows outlive the pipeline thread that added them
+             * (mem --manifest runs several pipelines), and mimalloc v3 mishandles
+             * reallocating an exited thread's block. */
+            new_rows = (prof_chunk_t*)malloc(new_cap * sizeof *new_rows);
+            if (new_rows) {
+                if (g_n) memcpy(new_rows, g_rows, g_n * sizeof *new_rows);
+                free(g_rows);
+            }
         }
         if (!new_rows) {   /* keep old g_rows intact; drop this chunk rather than crash */
             ++g_n_dropped;   /* count it so sp_finish can report the report is incomplete */

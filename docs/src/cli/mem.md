@@ -42,6 +42,9 @@ bwa-mem3 mem --meth -t 16 \
 
 #### Read inputs
 
+Read files are named on the command line, as described here, or listed in a
+[`--manifest`](#--manifest-file--several-read-groups-in-one-run) file.
+
 `in1.fq` and `in2.fq` may be plain or gzip-compressed FASTQ/FASTA files, `-` for
 stdin, a `<cmd` producer whose stdout is read, or an `http://` / `ftp://` URL.
 
@@ -79,6 +82,54 @@ bwa-mem2 ([#645](https://github.com/fg-labs/bwa-mem3/pull/645)):
   second input position) before the load. It used to fail after the load with
   the reader's error: `read failed`, or `[gzread] Is a directory` under
   `--legacy-reader`.
+
+#### `--manifest FILE` — several read groups in one run
+
+```bash
+bwa-mem3 mem -t 32 --bam=1 -o sample.bam --manifest lanes.txt ref.fa
+```
+
+Aligns every read group listed in `FILE`, one after another, with one index load,
+into one SAM or BAM output whose header holds every `@RG` line in manifest order.
+The only positional argument is `<idxbase>`. Each line describes one read group:
+
+```text
+# <in1.fq>             <in2.fq>               <@RG line, as for -R>
+L001/s_L001_R1.fq.gz   L001/s_L001_R2.fq.gz   "@RG\tID:L001\tSM:s\tPL:ILLUMINA\tPU:L001"
+L002/s_L002_R1.fq.gz   L002/s_L002_R2.fq.gz   "@RG\tID:L002\tSM:s\tPL:ILLUMINA\tPU:L002"
+single/s_extra.fq.gz   "@RG\tID:extra\tSM:s\tPL:ILLUMINA"
+```
+
+- Two read files make a paired-end group, one makes a single-end group; both
+  kinds may appear in one manifest.
+- Spaces or tabs separate the fields. A field in double quotes may hold either,
+  so quote paths with spaces and an `@RG` line with real tabs or spaces. Nothing
+  is special inside the quotes, and a field cannot itself contain a double quote.
+- Blank lines and lines whose first character is `#` are skipped. Windows line
+  endings and a UTF-8 byte-order mark are accepted.
+- Relative read paths start at the manifest's directory, not the working
+  directory. Read inputs must be files (or FIFOs): `-`, `<cmd` and URLs are not
+  supported.
+- Every read group ID must be unique: two lines may not share one, and an `-H`
+  `@RG` line may not declare it either.
+- `-R` and `-p` cannot be combined with `--manifest`. All other options, `-I`,
+  `-K`, `--meth` and `--bam` included, apply to every group.
+
+**Each group is aligned on its own.** A group is read, aligned and written before
+the next one is opened, so no batch holds reads of two groups, each group gets its
+own insert-size estimate, and read numbering (which breaks ties between equally
+good hits) starts over. The alignment records of a group are therefore
+byte-identical to those of a separate `mem -R` run on its files with the same
+options, `-t` and `-K`, and the manifest run writes them in manifest order. The
+header differs: it lists every group, and the `@PG` `CL:` field records this
+command line.
+
+Before the index is loaded, `mem` reads the whole manifest and checks every read
+file of every group (it exists, is not a directory and is readable), and that
+`-o` names none of them. The compression format is only examined when a group is
+opened. If a later group cannot be read, `mem` exits with a nonzero status
+without finishing the output: a BAM file is left without its end-of-file block,
+so `samtools quickcheck` rejects it.
 
 #### `-o STR` — output file
 
@@ -339,7 +390,9 @@ See [Equivalence with bwa-mem2 → Byte-identical output
 
 #### `-R STR` — read group header
 
-Injects a `@RG` header line and tags every alignment with `RG:Z:<ID>`. The
+Injects a `@RG` header line and tags every alignment with `RG:Z:<ID>`. To give
+several inputs their own read groups in one run, use
+[`--manifest`](#--manifest-file--several-read-groups-in-one-run) instead. The
 value is a tab-separated `@RG` line with literal `\t` escapes, for example:
 
 ```bash

@@ -291,6 +291,7 @@ int main(int argc, char* argv[])
             "--seed-order", "--compat", "--md", "--tie-break", "--bam-threads",
             "--ks-dedup", "--extend-tie-frac", "--extend-tie-floor",
             "--alt-project", "--alt-project-min-gap", "--alt-project-exclude-bed",
+            "--manifest",
 #ifdef STAGE_PROF
             "--profile",
 #endif
