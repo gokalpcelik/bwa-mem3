@@ -64,6 +64,7 @@ Authors: Vasimuddin Md <vasimuddin.md@intel.com>; Sanchit Misra <sanchit.misra@i
 #include "fast_reader_bseq.h"
 #include "rescue_band.h"
 #include "alt_lift.h"   /* --alt-project */
+#include "manifest.h"   /* --manifest */
 
 /* --cohort-slices / BWA_MEM3_COHORT_SLICES. Named here rather than repeated at
  * each site because the value is needed in four places -- the ramp's shift
@@ -1831,6 +1832,7 @@ static const char *stray_option_value_advice(const char *s)
 static void usage(const mem_opt_t *opt)
 {
     fprintf(stderr, "Usage: bwa-mem3 mem [options] <idxbase> <in1.fq> [in2.fq]\n");
+    fprintf(stderr, "       bwa-mem3 mem [options] --manifest <FILE> <idxbase>\n");
     fprintf(stderr, "Options:\n");
     fprintf(stderr, "  Algorithm options:\n");
     fprintf(stderr, "    -o STR        Output SAM file name\n");
@@ -1937,6 +1939,12 @@ static void usage(const mem_opt_t *opt)
     fprintf(stderr, "   -p            smart pairing (ignoring in2.fq)\n");
     fprintf(stderr, "   -R STR        read group header line such as '@RG\\tID:foo\\tSM:bar' [null]\n");
     fprintf(stderr, "   -H STR/FILE   insert STR to header if it starts with @; or insert lines in FILE [null]\n");
+    fprintf(stderr, "   --manifest FILE\n");
+    fprintf(stderr, "                 align several read groups with one index load into one output.\n");
+    fprintf(stderr, "                 One read group per line of FILE: <in1.fq> [in2.fq] \"@RG\\tID:...\"\n");
+    fprintf(stderr, "                 Relative paths start at FILE's directory. Each group is aligned\n");
+    fprintf(stderr, "                 on its own, so its records are those of a separate -R run with\n");
+    fprintf(stderr, "                 the same options. Replaces -R, <in1.fq> and [in2.fq]; not with -p\n");
     fprintf(stderr, "   -j            treat ALT contigs as part of the primary assembly (i.e. ignore <idxbase>.alt file)\n");
     fprintf(stderr, "   -5            for split alignment, take the alignment with the smallest coordinate as primary\n");
     fprintf(stderr, "   -q            don't modify mapQ of supplementary alignments\n");
@@ -2135,23 +2143,134 @@ static void meth_orig_ref_free_handles(ktp_aux_t *aux)
     }
 }
 
-/* Close the SE (and, if opened, PE) input readers that main_mem set up, so an
- * early error return taken *after* the readers are open does not leak them.
- * Mirrors the normal end-of-function teardown exactly; safe with the
- * zero-initialized handles (ko/ko2/fp/fp2 = 0, aux memset to 0), and the PE
- * branch is guarded on the PE reader actually existing. This runs on the
- * main thread during setup, before any worker threads spawn. */
-static void mem_close_input_readers(ktp_aux_t &aux, gzFile fp, gzFile fp2,
-                                    void *ko, void *ko2)
+/* Close the input readers mem_open_input_readers opened and reset every handle,
+ * so the same slots can take the next input: the read step picks paired-end
+ * reading from ks2/fr2, and a stale one would be read after it was freed. Safe
+ * on handles never opened (all zero). *rc1 / *rc2 receive kclose's status for
+ * each input, which is non-zero when a `<cmd` producer failed. Runs on the main
+ * thread while no pipeline thread exists. */
+static void mem_close_input_readers(ktp_aux_t &aux, gzFile &fp, gzFile &fp2,
+                                    void *&ko, void *&ko2,
+                                    int *rc1 = NULL, int *rc2 = NULL)
 {
-    if (aux.legacy_reader) { kseq_destroy(aux.ks); err_gzclose(fp); }
-    else { fast_kseq_destroy(aux.frks); fast_reader_close(aux.fr1); }
-    kclose(ko);
-    if (aux.ks2 || aux.fr2) {
-        if (aux.legacy_reader) { kseq_destroy(aux.ks2); err_gzclose(fp2); }
-        else { fast_kseq_destroy(aux.frks2); fast_reader_close(aux.fr2); }
-        kclose(ko2);
+    if (aux.ks) { kseq_destroy(aux.ks); err_gzclose(fp); }
+    if (aux.fr1) { fast_kseq_destroy(aux.frks); fast_reader_close(aux.fr1); }
+    const int status1 = ko != NULL ? kclose(ko) : 0;
+    if (aux.ks2) { kseq_destroy(aux.ks2); err_gzclose(fp2); }
+    if (aux.fr2) { fast_kseq_destroy(aux.frks2); fast_reader_close(aux.fr2); }
+    const int status2 = ko2 != NULL ? kclose(ko2) : 0;
+    aux.ks = aux.ks2 = NULL;
+    aux.fr1 = aux.fr2 = NULL;
+    aux.frks = aux.frks2 = NULL;
+    fp = fp2 = NULL;
+    ko = ko2 = NULL;
+    if (rc1 != NULL) *rc1 = status1;
+    if (rc2 != NULL) *rc2 = status2;
+}
+
+/* Open one input's reads: path1, plus path2 when it is non-NULL (paired-end in
+ * two files). Returns 0, or -1 after saying why, with nothing left open. Leaves
+ * opt->flag to the caller. */
+static int mem_open_input_readers(ktp_aux_t &aux, const char *path1, const char *path2,
+                                  gzFile &fp, gzFile &fp2, void *&ko, void *&ko2)
+{
+    static const char who[] = "main_mem";
+    int fd = -1, fd2 = -1;
+
+    ko = kopen(path1, &fd);
+    if (ko == NULL) {
+        fprintf(stderr, "[E::%s] fail to open file `%s'.\n", who, path1);
+        return -1;
     }
+    if (aux.legacy_reader) {
+        fp = gzdopen(fd, "r");
+        if (fp == NULL) {
+            fprintf(stderr, "[E::%s] fail to open file `%s'.\n", who, path1);
+            close(fd);   // gzdopen failed, so nothing else owns fd; kclose does not close it
+            mem_close_input_readers(aux, fp, fp2, ko, ko2);
+            return -1;
+        }
+        aux.ks = kseq_init(fp);
+    } else {
+        const char *fr_err = NULL;
+        aux.fr1 = fast_reader_dopen(fd, &fr_err);
+        if (aux.fr1 == NULL) {
+            fprintf(stderr, "[E::%s] %s\n", who, fr_err ? fr_err : "failed to open input");
+            mem_close_input_readers(aux, fp, fp2, ko, ko2);
+            return -1;
+        }
+        aux.frks = fast_kseq_init(aux.fr1);
+    }
+    if (path2 == NULL) return 0;
+
+    ko2 = kopen(path2, &fd2);
+    if (ko2 == NULL) {
+        fprintf(stderr, "[E::%s] failed to open file `%s'.\n", who, path2);
+        mem_close_input_readers(aux, fp, fp2, ko, ko2);
+        return -1;
+    }
+    if (aux.legacy_reader) {
+        fp2 = gzdopen(fd2, "r");
+        if (fp2 == NULL) {
+            fprintf(stderr, "[E::%s] fail to open file `%s'.\n", who, path2);
+            close(fd2);  // as for fd above
+            mem_close_input_readers(aux, fp, fp2, ko, ko2);
+            return -1;
+        }
+        aux.ks2 = kseq_init(fp2);
+    } else {
+        const char *fr_err = NULL;
+        aux.fr2 = fast_reader_dopen(fd2, &fr_err);
+        if (aux.fr2 == NULL) {
+            fprintf(stderr, "[E::%s] %s\n", who, fr_err ? fr_err : "failed to open input");
+            mem_close_input_readers(aux, fp, fp2, ko, ko2);
+            return -1;
+        }
+        aux.frks2 = fast_kseq_init(aux.fr2);
+    }
+    return 0;
+}
+
+/* --manifest: put the run state where a fresh `mem -R <this @RG> <these reads>`
+ * run would have it, so the group's records are the ones that run writes. The
+ * index, the options and the output writer stay as they are. Call between
+ * pipeline runs only: compute threads read bwa_rg_id and opt. */
+static void mem_begin_read_group(ktp_aux_t &aux, const manifest_entry_t &group,
+                                 int index, int n_groups)
+{
+    mem_opt_t *opt = aux.opt;
+
+    /* The previous pipeline run paired and emitted every cohort it read. */
+    xassert(aux.cohort_seqs == NULL && aux.cohort_n == 0 && aux.cohort_cap == 0 &&
+            aux.cohort_arena == NULL && aux.cohort_bases == 0 &&
+            aux.cohort_slice == 0 && aux.ramp_prev_target == 0,
+            "a read group started with reads of the previous one still pending");
+
+    xassert(group.rg_id.size() < sizeof(bwa_rg_id), "read group ID too long");
+    memset(bwa_rg_id, 0, sizeof(bwa_rg_id));
+    memcpy(bwa_rg_id, group.rg_id.c_str(), group.rg_id.size());
+
+    if (group.reads2.empty()) opt->flag &= ~MEM_F_PE;
+    else                      opt->flag |= MEM_F_PE;
+    aux.n_processed = 0;       /* read numbers break ties between equal hits */
+    aux.cohort_index = 0;
+    opt->est_insert_high = 0;  /* learned from the previous group's pairs */
+
+    fprintf(stderr, "[M::%s] read group %d/%d '%s' (manifest line %d): %s%s%s\n",
+            "main_mem", index + 1, n_groups, group.rg_id.c_str(), group.line,
+            group.reads1.c_str(), group.reads2.empty() ? "" : " ",
+            group.reads2.c_str());
+}
+
+/* --manifest: free the scratch buffers that outlive a pipeline run and are grown
+ * with realloc by its threads, which have now exited. mimalloc v3 corrupts the
+ * heap when a block of an exited thread is reallocated (see kt_pool_t in
+ * kthread.cpp); the next run allocates them afresh. */
+static void mem_release_pipeline_scratch(void)
+{
+    mem_readmemo_teardown();
+    if (g_meth_bam_writer != NULL)
+        meth_bam_writer_release_scratch(g_meth_bam_writer);
 }
 
 int main_mem(int argc, char *argv[])
@@ -2277,6 +2396,8 @@ int main_mem(int argc, char *argv[])
     ktp_aux_t     aux;
     bool          is_o       = 0;
     const char   *out_path   = NULL;   /* -o/-f path; opened lazily so --bam can claim it */
+    const char   *manifest_path = NULL;          /* --manifest */
+    std::vector<manifest_entry_t> manifest;      /* its read groups, once loaded */
     bool          out_opened = false;  /* true iff aux.fp is a real fopen()'d FILE* we own */
     uint8_t      *ref_string;
 
@@ -2343,6 +2464,7 @@ int main_mem(int argc, char *argv[])
         OPT_DEDUP,
         OPT_DEDUP_READS,
         OPT_KS_DEDUP,
+        OPT_MANIFEST,
         OPT_HELP,
     };
     static struct option long_opts[] = {
@@ -2385,6 +2507,7 @@ int main_mem(int argc, char *argv[])
         {"compat",                   required_argument, 0, OPT_COMPAT},
         {"compat-allow-divergent",   no_argument,       0, OPT_COMPAT_ALLOW_DIVERGENT},
         {"legacy-reader",            no_argument,       0, OPT_LEGACY_READER},
+        {"manifest",                 required_argument, 0, OPT_MANIFEST},
         {"hic",                      no_argument,       0, OPT_HIC},
 #ifdef STAGE_PROF
         {"profile",                  required_argument, 0, OPT_PROFILE},
@@ -2738,6 +2861,16 @@ int main_mem(int argc, char *argv[])
                     fclose(fp);
                 }
             } else hdr_line = bwa_insert_header(optarg, hdr_line);
+        }
+        else if (c == OPT_MANIFEST) {
+            if (manifest_path != NULL || *optarg == '\0' || strcmp(optarg, "-") == 0) {
+                fprintf(stderr, "[E::%s] --manifest takes one file name and may be given "
+                                "only once\n", __func__);
+                free(opt);
+                if (out_opened) fclose(aux.fp);
+                return 1;
+            }
+            manifest_path = optarg;
         }
         else if (c == OPT_BAM) {
             opt->bam_mode = 1;
@@ -3208,6 +3341,7 @@ int main_mem(int argc, char *argv[])
     }
 
     /* Check output file name */
+    const bool rg_option_given = rg_line != NULL;
     if (rg_line)
     {
         hdr_line = bwa_insert_header(rg_line, hdr_line);
@@ -3251,12 +3385,46 @@ int main_mem(int argc, char *argv[])
         if (out_opened) fclose(aux.fp);
         return 1;
     }
-    if (optind + 2 != argc && optind + 3 != argc) {
+    if (manifest_path != NULL ? optind >= argc
+                              : (optind + 2 != argc && optind + 3 != argc)) {
         usage(opt);
         free(opt);
         if (out_opened)
             fclose(aux.fp);
         return 1;
+    }
+    /* --manifest: read the whole file now, so that any mistake in it is reported
+     * before the index load, and add its @RG records to the header text, which
+     * every writer takes whole. */
+    if (manifest_path != NULL) {
+        std::string error;
+        if (rg_option_given)
+            error = "-R cannot be combined with --manifest (each manifest line "
+                    "carries its own @RG)";
+        else if (opt->flag & MEM_F_SMARTPE)
+            error = "-p cannot be combined with --manifest";
+        else if (optind + 1 != argc)
+            error = "--manifest takes only <idxbase>; the read files come from "
+                    "the manifest";
+        else if (manifest_load(manifest_path, manifest, error) != 0)
+            error = std::string("--manifest ") + manifest_path + ": " + error;
+        /* Against the -H text alone, before any manifest record joins it. */
+        for (size_t k = 0; error.empty() && k < manifest.size(); ++k) {
+            const manifest_entry_t &g = manifest[k];
+            if (bwa_hdr_record_overridden(g.rg_record.c_str(), g.rg_record.size(), hdr_line))
+                error = std::string("--manifest ") + manifest_path + ": line " +
+                        std::to_string(g.line) + ": read group ID '" + g.rg_id +
+                        "' is also declared by an -H @RG line";
+        }
+        if (!error.empty()) {
+            fprintf(stderr, "[E::%s] %s\n", __func__, error.c_str());
+            free(hdr_line);
+            free(opt);
+            if (out_opened) fclose(aux.fp);
+            return 1;
+        }
+        for (const manifest_entry_t &g : manifest)
+            hdr_line = bwa_insert_header(g.rg_arg.c_str(), hdr_line);
     }
     if (alt_project_gap_set && !alt_project) {
         fprintf(stderr, "[E::%s] --alt-project-min-gap requires --alt-project\n", __func__);
@@ -3939,7 +4107,7 @@ int main_mem(int argc, char *argv[])
      * fail after the load with the reader's error ("read failed", or
      * "[gzread] Is a directory" under --legacy-reader) and now gets "fail to
      * open file" ("failed to open file" as R2) before it. */
-    {
+    if (manifest_path == NULL) {
         int n_in = (optind + 2 < argc && !(opt->flag & MEM_F_PE)) ? 2 : 1;
         for (int k = 1; k <= n_in; ++k) {
             const char *fn = argv[optind + k];
@@ -3954,6 +4122,48 @@ int main_mem(int argc, char *argv[])
                 if (out_opened) fclose(aux.fp);
                 return 1;
             }
+        }
+    }
+
+    /* --manifest: the same early check, stricter. Every file of every read group
+     * must be readable before the index load, since a later group's would
+     * otherwise be missed only after the earlier groups were aligned. -o is
+     * truncated when the output opens, ahead of most groups' reads, so it must
+     * not be one of them. Nothing is opened here (a FIFO would block). */
+    if (manifest_path != NULL) {
+        struct stat out_st;
+        const bool check_out = is_o && strcmp(out_path, "-") != 0 &&
+                               stat(out_path, &out_st) == 0 && S_ISREG(out_st.st_mode);
+        const auto is_output = [&](const struct stat &st) {
+            return check_out && st.st_dev == out_st.st_dev && st.st_ino == out_st.st_ino;
+        };
+        std::string error;
+        struct stat st;
+        if (stat(manifest_path, &st) == 0 && is_output(st))
+            error = std::string("-o ") + out_path + " is the manifest itself";
+        for (size_t k = 0; error.empty() && k < manifest.size(); ++k) {
+            const manifest_entry_t &g = manifest[k];
+            const std::string *files[2] = { &g.reads1, &g.reads2 };
+            for (int j = 0; error.empty() && j < 2; ++j) {
+                const char *fn = files[j]->c_str();
+                if (*fn == '\0') continue;   /* single-end */
+                const char *why = NULL;
+                if (stat(fn, &st) != 0) why = strerror(errno);
+                else if (S_ISDIR(st.st_mode)) why = strerror(EISDIR);
+                else if (access(fn, R_OK) != 0) why = strerror(errno);
+                else if (is_output(st)) why = "it is also the -o output file";
+                if (why != NULL)
+                    error = "line " + std::to_string(g.line) + ": fail to open file `" +
+                            fn + "': " + why;
+            }
+        }
+        if (!error.empty()) {
+            fprintf(stderr, "[E::%s] --manifest %s: %s\n", __func__, manifest_path,
+                    error.c_str());
+            free(hdr_line);
+            free(opt);
+            if (out_opened) fclose(aux.fp);
+            return 1;
         }
     }
 
@@ -4220,98 +4430,30 @@ int main_mem(int argc, char *argv[])
         for (i = 0; i < aux.meth_orig_bns->n_seqs; ++i)
             aux.meth_orig_bns->anns[i].is_alt = 0;
 
-    /* READS file operations */
-    ko = kopen(argv[optind + 1], &fd);
-	if (ko == 0) {
-		fprintf(stderr, "[E::%s] fail to open file `%s'.\n", __func__, argv[optind + 1]);
+    /* READS file operations. Under --manifest these are the first read group's
+     * files; the others open one at a time, each after the group before it has
+     * been written. */
+    const char *reads1 = manifest_path != NULL ? manifest[0].reads1.c_str()
+                                               : argv[optind + 1];
+    const char *reads2 = NULL;
+    bool second_file_ignored = false;
+    if (manifest_path != NULL) {
+        if (!manifest[0].reads2.empty()) reads2 = manifest[0].reads2.c_str();
+    } else if (optind + 2 < argc) {
+        // PAIRED_END
+        if (opt->flag & MEM_F_PE) second_file_ignored = true;
+        else reads2 = argv[optind + 2];
+    }
+    if (mem_open_input_readers(aux, reads1, reads2, fp, fp2, ko, ko2) != 0) {
         free(opt);
-        if (out_opened)
-            fclose(aux.fp);
+        if (out_opened) fclose(aux.fp);
         delete aux.fmi;
-        // kclose(ko);
         return 1;
     }
-    // fp = gzopen(argv[optind + 1], "r");
-    if (aux.legacy_reader) {
-        fp = gzdopen(fd, "r");
-        if (fp == NULL) {
-            fprintf(stderr, "[E::%s] fail to open file `%s'.\n", __func__, argv[optind + 1]);
-            free(opt);
-            if (out_opened) fclose(aux.fp);
-            delete aux.fmi;
-            close(fd);   // gzdopen failed, so nothing else owns fd; kclose does not close it
-            kclose(ko);
-            return 1;
-        }
-        aux.ks = kseq_init(fp);
-    } else {
-        const char *fr_err = NULL;
-        aux.fr1 = fast_reader_dopen(fd, &fr_err);
-        if (aux.fr1 == NULL) {
-            fprintf(stderr, "[E::%s] %s\n", __func__, fr_err ? fr_err : "failed to open input");
-            free(opt);
-            if (out_opened) fclose(aux.fp);
-            delete aux.fmi;
-            kclose(ko);
-            return 1;
-        }
-        aux.frks = fast_kseq_init(aux.fr1);
-    }
-
-    // PAIRED_END
-    /* Handling Paired-end reads */
-    aux.ks2 = 0;
-    if (optind + 2 < argc) {
-        if (opt->flag & MEM_F_PE) {
-            fprintf(stderr, "[W::%s] when '-p' is in use, the second query file is ignored.\n",
-                    __func__);
-        }
-        else
-        {
-            ko2 = kopen(argv[optind + 2], &fd2);
-            if (ko2 == 0) {
-                fprintf(stderr, "[E::%s] failed to open file `%s'.\n", __func__, argv[optind + 2]);
-                free(opt);
-                // kclose(ko) below owns and frees the handle; a free(ko) here
-                // would make that a use-after-free + double free.
-                if (aux.legacy_reader) { err_gzclose(fp); kseq_destroy(aux.ks); }
-                else { fast_kseq_destroy(aux.frks); fast_reader_close(aux.fr1); }
-                if (out_opened)
-                    fclose(aux.fp);
-                delete aux.fmi;
-                kclose(ko);
-                // kclose(ko2);
-                return 1;
-            }
-            if (aux.legacy_reader) {
-                fp2 = gzdopen(fd2, "r");
-                if (fp2 == NULL) {
-                    fprintf(stderr, "[E::%s] fail to open file `%s'.\n", __func__, argv[optind + 2]);
-                    free(opt);
-                    err_gzclose(fp); kseq_destroy(aux.ks);
-                    if (out_opened) fclose(aux.fp);
-                    delete aux.fmi; kclose(ko);
-                    close(fd2);   // gzdopen failed, so nothing else owns fd2; kclose does not close it
-                    kclose(ko2);
-                    return 1;
-                }
-                aux.ks2 = kseq_init(fp2);
-            } else {
-                const char *fr_err2 = NULL;
-                aux.fr2 = fast_reader_dopen(fd2, &fr_err2);
-                if (aux.fr2 == NULL) {
-                    fprintf(stderr, "[E::%s] %s\n", __func__, fr_err2 ? fr_err2 : "failed to open input");
-                    free(opt);
-                    fast_kseq_destroy(aux.frks); fast_reader_close(aux.fr1);
-                    if (out_opened) fclose(aux.fp);
-                    delete aux.fmi; kclose(ko); kclose(ko2);
-                    return 1;
-                }
-                aux.frks2 = fast_kseq_init(aux.fr2);
-            }
-            opt->flag |= MEM_F_PE;
-        }
-    }
+    if (second_file_ignored)
+        fprintf(stderr, "[W::%s] when '-p' is in use, the second query file is ignored.\n",
+                __func__);
+    if (reads2 != NULL) opt->flag |= MEM_F_PE;
 
     /* Look up optional per-index header records (<prefix>.hdr or
      * <baseprefix>.dict) once and route them into both output paths. The
@@ -4659,7 +4801,8 @@ int main_mem(int argc, char *argv[])
 #else
         const char *sp_arch = "unknown";
 #endif
-        const char *sp_in = (optind + 1 < argc) ? argv[optind + 1]
+        const char *sp_in = manifest_path != NULL ? manifest_path
+                          : (optind + 1 < argc) ? argv[optind + 1]
                           : (optind < argc ? argv[optind] : "");
         sp_init(profile_path, "bwa-mem3", PACKAGE_VERSION, sp_arch, opt->n_threads,
                 opt->bam_mode ? "bam" : "sam",
@@ -4671,8 +4814,34 @@ int main_mem(int argc, char *argv[])
 
     tim = __rdtsc();
 
-    /* Relay process function */
-    process(&aux, fp, fp2, pipe_workers);
+    /* Relay process function: once, or under --manifest once per read group, so
+     * no batch, insert-size estimate or read number crosses from one group into
+     * the next. The index and the output writer serve all of them. */
+    const int n_groups = manifest_path != NULL ? (int) manifest.size() : 1;
+    for (int g = 0; g < n_groups; ++g) {
+        if (manifest_path != NULL) {
+            const manifest_entry_t &group = manifest[g];
+            if (g > 0) {
+                int rc1 = 0, rc2 = 0;
+                mem_close_input_readers(aux, fp, fp2, ko, ko2, &rc1, &rc2);
+                if (rc1 != 0 || rc2 != 0)
+                    err_fatal(__func__, "closing the input of read group '%s' failed",
+                              manifest[g - 1].rg_id.c_str());
+                mem_release_pipeline_scratch();
+                reads1 = group.reads1.c_str();
+                reads2 = group.reads2.empty() ? NULL : group.reads2.c_str();
+                /* Fatal rather than a return: closing the writer would finish the
+                 * output (a BAM gets its EOF block), and a file lacking whole read
+                 * groups must not pass for a complete one. */
+                if (mem_open_input_readers(aux, reads1, reads2, fp, fp2, ko, ko2) != 0)
+                    err_fatal(__func__, "--manifest line %d: cannot read the files of "
+                              "read group '%s'; the output is incomplete",
+                              group.line, group.rg_id.c_str());
+            }
+            mem_begin_read_group(aux, group, g, n_groups);
+        }
+        process(&aux, fp, fp2, pipe_workers);
+    }
 
     tprof[PROCESS][0] += __rdtsc() - tim;
 
@@ -4701,19 +4870,10 @@ int main_mem(int argc, char *argv[])
     free(idx_hdr_lines);
     free(meth_orig_hdr_lines);
     free(opt);
-    if (aux.legacy_reader) { kseq_destroy(aux.ks); err_gzclose(fp); }
-    else { fast_kseq_destroy(aux.frks); fast_reader_close(aux.fr1); }
     // kclose reaps a `<cmd` input producer and returns its non-zero exit status;
     // capture it so a failed producer can't masquerade as a successful run.
-    int ko_close_rc = kclose(ko);
-
-    // PAIRED_END
-    int ko2_close_rc = 0;
-    if (aux.ks2 || aux.fr2) {
-        if (aux.legacy_reader) { kseq_destroy(aux.ks2); err_gzclose(fp2); }
-        else { fast_kseq_destroy(aux.frks2); fast_reader_close(aux.fr2); }
-        ko2_close_rc = kclose(ko2);
-    }
+    int ko_close_rc = 0, ko2_close_rc = 0;
+    mem_close_input_readers(aux, fp, fp2, ko, ko2, &ko_close_rc, &ko2_close_rc);
 
     /* BGZF flush + EOF marker errors surface only on close. Propagate to the
      * exit code so a truncated BAM doesn't masquerade as a successful run. */
@@ -4722,12 +4882,12 @@ int main_mem(int argc, char *argv[])
     // code) so a two-input run tells the user which `<cmd` producer died.
     if (ko_close_rc != 0) {
         fprintf(stderr, "ERROR: input command `%s' exited with status %d\n",
-                argv[optind + 1], ko_close_rc);
+                reads1, ko_close_rc);
         exit_code = 1;
     }
     if (ko2_close_rc != 0) {
         fprintf(stderr, "ERROR: input command `%s' exited with status %d\n",
-                argv[optind + 2], ko2_close_rc);
+                reads2, ko2_close_rc);
         exit_code = 1;
     }
     if (meth_mode_local && g_meth_bam_writer != NULL) {

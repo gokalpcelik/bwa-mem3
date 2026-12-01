@@ -62,6 +62,23 @@ string is embedded as an `RG:Z:` tag on every output record.
 > bwa-mem3 mem -R $'@RG\tID:s1\tSM:sample1' -t 16 ref.fa R1.fq.gz R2.fq.gz
 > ```
 
+### Several read groups at once: `--manifest`
+
+When one sample comes as several lanes or libraries, list them in a file, one read
+group per line, and align them all with one index load:
+
+```text
+L001_R1.fq.gz  L001_R2.fq.gz  "@RG\tID:L001\tSM:sample1"
+L002_R1.fq.gz  L002_R2.fq.gz  "@RG\tID:L002\tSM:sample1"
+```
+
+```bash
+bwa-mem3 mem -t 16 --manifest lanes.txt ref.fa > sample1.sam
+```
+
+The format and the guarantees are in the
+[CLI reference](../cli/mem.md#--manifest-file--several-read-groups-in-one-run).
+
 ### Chunk size: `-K`
 
 ```text

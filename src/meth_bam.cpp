@@ -300,6 +300,15 @@ int meth_bam_writer_write(meth_bam_writer_t *w, bam1_t *b)
     return hts_periodic_sync(&w->sync, w->fp);
 }
 
+void meth_bam_writer_release_scratch(meth_bam_writer_t *w)
+{
+    if (w == NULL || w->fp == NULL) return;
+    /* htslib's SAM-text line buffer; sam_write1 allocates it again on demand. */
+    free(w->fp->line.s);
+    w->fp->line.s = NULL;
+    w->fp->line.l = w->fp->line.m = 0;
+}
+
 int meth_bam_writer_close(meth_bam_writer_t *w)
 {
     if (w == NULL) return 0;

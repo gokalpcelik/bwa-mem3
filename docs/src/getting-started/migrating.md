@@ -48,6 +48,10 @@ haplotypes decide where a read is placed, writing it on the primary assembly, an
 provenance tags still name them; also a hard error with `--compat`). See the
 [CLI reference](../cli/mem.md).
 
+`--manifest FILE` (opt-in) aligns several read groups, each with its own `@RG`
+line, with one index load into one output; each group's records are those of a
+separate `-R` run.
+
 Other opt-in flags that leave default output unchanged: `--md short|none` (a
 shorter `MD` under `--meth`, or none at all), `--seed-order local-longest`
 (reorders seeds before chaining, [#186](https://github.com/fg-labs/bwa-mem3/pull/186);

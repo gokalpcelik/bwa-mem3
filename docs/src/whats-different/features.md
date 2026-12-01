@@ -719,6 +719,20 @@ under `--legacy-reader`). It now fails before the load with `fail to open file`
 Inputs are still opened after the load, so a slow producer never delays it.
 Alignment output is unchanged. Details: [`mem` → Read inputs](../cli/mem.md#read-inputs).
 
+## `--manifest` several read groups in one run
+
+bwa and bwa-mem2 take one pair of read files and one `-R` read group per run, so
+a sample sequenced over several lanes needs one index load per lane and a merge
+afterwards. `bwa-mem3 mem --manifest FILE <idxbase>` reads a list of read groups,
+each with its read file or pair of files and its `@RG` line, loads the index once
+and writes one SAM or BAM output.
+
+Each group is read, aligned and written before the next starts, so its alignment
+records are byte-identical to those of a separate `-R` run with the same options,
+`-t` and `-K`; no batch, insert-size estimate or read number is shared between
+groups. Opt-in, and output without it is unchanged. Details:
+[`mem` → `--manifest`](../cli/mem.md#--manifest-file--several-read-groups-in-one-run).
+
 ## Changes catalog
 
 | Item | bwa-mem3 PR | Upstream PR/issue | Status |
@@ -731,6 +745,7 @@ Alignment output is unchanged. Details: [`mem` → Read inputs](../cli/mem.md#re
 | `--md` MD tag form | [#754](https://github.com/fg-labs/bwa-mem3/pull/754) | — | fork-only (opt-in; the default `full` is unchanged output) |
 | `--tie-break name` input-order-independent tie-breaks | [#767](https://github.com/fg-labs/bwa-mem3/pull/767) | — | fork-only (opt-in; the default `index` matches both upstreams) |
 | `--alt-project` ALT projection onto the primary assembly | [#775](https://github.com/fg-labs/bwa-mem3/pull/775) | — | fork-only (opt-in, off by default) |
+| `--manifest` several read groups in one run | _pending_ | — | fork-only (opt-in; each group's alignment records are byte-identical to a separate `-R` run's) |
 | `--hic` Hi-C preset | [#372](https://github.com/fg-labs/bwa-mem3/pull/372) | — | fork-only spelling (opt-in, off by default; sets the same flag bits as `-5SP`, which both upstreams also accept, so identical by construction — the regression confirms byte-identity on phix-derived PE reads with `@PG` excluded, not a cross-host/cross-tier claim) |
 | `bwa-mem3 shm` shared-memory index | [#65](https://github.com/fg-labs/bwa-mem3/pull/65) | — | fork-only |
 | `shm --meth` symmetry | [#67](https://github.com/fg-labs/bwa-mem3/pull/67) | — | fork-only |

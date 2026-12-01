@@ -71,6 +71,11 @@ meth_bam_writer_t *meth_bam_writer_open(const char *path_or_dash,
 /* Write one bam1_t. Returns 0 on success, -1 on error. */
 int meth_bam_writer_write(meth_bam_writer_t *w, struct bam1_t *b);
 
+/* Free the reusable text buffer htslib keeps in the output file; the next write
+ * allocates it again. NULL-safe. For a caller whose writing thread has exited and
+ * that will write more from another one (mem --manifest). */
+void meth_bam_writer_release_scratch(meth_bam_writer_t *w);
+
 /* Close the writer, flushing the BGZF EOF marker when the container is BAM.
  * Frees internal hdr and htsFile. Returns 0 on success, -1 on error. */
 int meth_bam_writer_close(meth_bam_writer_t *w);

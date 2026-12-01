@@ -848,6 +848,14 @@ jobs:
         if: matrix.os == 'ubuntu-24.04-arm'
         run: BWA_MEM3=./bwa-mem3 bash test/regression/mem_pair_cli.sh
 
+      - name: mem CLI manifest (several read groups == separate runs, each SIMD tier)
+        # `--manifest` records against separate -R runs of each read group, on
+        # the same reference; neon here, avx2 and avx512bw in
+        # canonical-regressions. With MEM_MANIFEST_CLI_REQUIRE_TOOLS=1 a missing
+        # samtools fails the step instead of skipping the BAM checks.
+        if: matrix.os == 'ubuntu-24.04-arm'
+        run: BWA_MEM3=./bwa-mem3 MEM_MANIFEST_CLI_REQUIRE_TOOLS=1 bash test/regression/mem_manifest_cli.sh
+
       - name: Build doctest framework and unit binary
         # Invoke via the parent `test-binaries` target so ARCH_FLAGS
         # propagate from libbwa.a's build into the test CXXFLAGS. Ensures
@@ -1890,6 +1898,13 @@ jobs:
         # on the same reference, under avx2 and, where the runner has it,
         # avx512bw; the Linux ARM64 row runs it under neon.
         run: BWA_MEM3="$GITHUB_WORKSPACE/bwa-mem3" bash test/regression/mem_pair_cli.sh
+
+      - name: mem CLI manifest (several read groups == separate runs, each SIMD tier)
+        # Each read group of a `--manifest` run writes the records of a separate
+        # -R run, under avx2 and, where the runner has it, avx512bw; the Linux
+        # ARM64 row runs it under neon. A missing samtools fails the step
+        # (MEM_MANIFEST_CLI_REQUIRE_TOOLS=1).
+        run: BWA_MEM3="$GITHUB_WORKSPACE/bwa-mem3" MEM_MANIFEST_CLI_REQUIRE_TOOLS=1 bash test/regression/mem_manifest_cli.sh
 
       - name: Rescue identity under each forced x86 tier (generated PE fixture)
         # The kswv rescue kernels differ per tier, so the 11-op cell (and the

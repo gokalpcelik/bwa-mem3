@@ -1,4 +1,5 @@
 Usage: bwa-mem3 mem [options] <idxbase> <in1.fq> [in2.fq]
+       bwa-mem3 mem [options] --manifest <FILE> <idxbase>
 Options:
   Algorithm options:
     -o STR        Output SAM file name
@@ -98,6 +99,12 @@ Input/output options:
    -p            smart pairing (ignoring in2.fq)
    -R STR        read group header line such as '@RG\tID:foo\tSM:bar' [null]
    -H STR/FILE   insert STR to header if it starts with @; or insert lines in FILE [null]
+   --manifest FILE
+                 align several read groups with one index load into one output.
+                 One read group per line of FILE: <in1.fq> [in2.fq] "@RG\tID:..."
+                 Relative paths start at FILE's directory. Each group is aligned
+                 on its own, so its records are those of a separate -R run with
+                 the same options. Replaces -R, <in1.fq> and [in2.fq]; not with -p
    -j            treat ALT contigs as part of the primary assembly (i.e. ignore <idxbase>.alt file)
    -5            for split alignment, take the alignment with the smallest coordinate as primary
    -q            don't modify mapQ of supplementary alignments
